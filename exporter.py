@@ -85,6 +85,18 @@ SKIP_FORKS = os.environ.get("SKIP_FORKS", "1") != "0"
 # repo is not always pushedAt null. Within this window it counts as never pushed.
 CREATED_EMPTY_GRACE_SECONDS = 60
 
+# Issues and PRs "waiting on the owner": the last human activity on them is by
+# someone else. Bot logins (anything ending [bot], plus this list) are ignored
+# as activity, because a CI or review bot commenting on the owner's own PR is
+# not somebody waiting for an answer. An item a bot OPENED still counts until
+# the owner touches it -- a dependabot PR nobody looks at is exactly the thing
+# that rots.
+GITHUB_BOTS = {b.strip().lower() for b in
+               os.environ.get("GITHUB_BOTS",
+                              "dependabot,renovate,github-actions,copilot,"
+                              "copilot-swe-agent,claude,codecov,sonarqubecloud,unraid-bot").split(",")
+               if b.strip()}
+
 # --- flow (is work closing, and is it closing by itself?) -----------------
 #
 # Everything above is a snapshot: how much is open right now. Flow is the
@@ -195,6 +207,17 @@ query($login:String!, $cursor:String) {
             number title createdAt isDraft mergeable url
             headRefName baseRefName
             author { login }
+            comments(last:5) { nodes { createdAt author { login } } }
+            reviews(last:5) { nodes { submittedAt author { login } } }
+          }
+        }
+        issues(states:OPEN, first:50,
+               orderBy:{field:CREATED_AT, direction:DESC}) {
+          totalCount
+          nodes {
+            number title createdAt url
+            author { login }
+            comments(last:5) { nodes { createdAt author { login } } }
           }
         }
         merged: pullRequests(states:MERGED, first:30,
@@ -246,6 +269,82 @@ def _created_empty(repo):
     except ValueError:
         return False
     return abs(pushed - created) <= CREATED_EMPTY_GRACE_SECONDS
+
+
+def _gh_kind(login):
+    """owner, bot or external, for a GitHub login."""
+    lg = (login or "").lower()
+    if GITHUB_OWNER and lg == GITHUB_OWNER.lower():
+        return "owner"
+    if not lg or lg.endswith("[bot]") or lg in GITHUB_BOTS:
+        # A deleted ("ghost") account comes back as author null; treat it like
+        # a bot rather than inventing a person who is waiting.
+        return "bot"
+    return "external"
+
+
+def _gh_waiting(item):
+    """(waiting, since_ts, last_login) for an open issue or PR.
+
+    The last non-bot activity decides it: the item's creation, then each
+    comment and review. If that was by the owner, nothing waits on them.
+    """
+    author = (item.get("author") or {}).get("login", "")
+    acts = [(_ts(item.get("createdAt")) or 0, author)]
+    for c in (item.get("comments") or {}).get("nodes") or []:
+        acts.append((_ts(c.get("createdAt")) or 0, (c.get("author") or {}).get("login", "")))
+    for r in (item.get("reviews") or {}).get("nodes") or []:
+        acts.append((_ts(r.get("submittedAt")) or 0, (r.get("author") or {}).get("login", "")))
+    human = [a for a in acts[1:] if _gh_kind(a[1]) != "bot"]
+    last = max([acts[0]] + human)
+    return _gh_kind(last[1]) != "owner", last[0], last[1]
+
+
+def _gh_items(live, now):
+    """Open issues and PRs as one list of series lines."""
+    out = []
+    a = out.append
+    a("# HELP github_items_open Open issues and pull requests per repository.")
+    a("# TYPE github_items_open gauge")
+    a("# HELP github_item_info One series per open issue or PR. Value is its age in days.")
+    a("# TYPE github_item_info gauge")
+    a("# HELP github_item_waiting_days Open items whose last human activity is not the owner's. Value is days since that activity.")
+    a("# TYPE github_item_waiting_days gauge")
+    a("# HELP github_items_waiting Open items waiting on the owner, per kind.")
+    a("# TYPE github_items_waiting gauge")
+    counts, infos, waits = [], [], []
+    nwait = {"issue": 0, "pr": 0}
+    for r in live:
+        for kind, key in (("issue", "issues"), ("pr", "pullRequests")):
+            block = r.get(key) or {}
+            n = block.get("totalCount", 0)
+            if n:
+                counts.append(f'github_items_open{{kind="{kind}",repo="{_esc(r["name"])}"}} {n}')
+            for it in block.get("nodes") or []:
+                login = (it.get("author") or {}).get("login", "")
+                waiting, since, last_by = _gh_waiting(it)
+                labels = (f'kind="{kind}",'
+                          f'repo="{_esc(r["name"])}",'
+                          f'number="{it.get("number","")}",'
+                          f'title="{_esc(it.get("title",""))}",'
+                          f'author="{_esc(login)}",'
+                          f'author_kind="{_gh_kind(login)}",'
+                          f'url="{_esc(it.get("url",""))}"')
+                created = _ts(it.get("createdAt"))
+                age = (now - created) / 86400.0 if created else 0.0
+                infos.append(f'github_item_info{{{labels},'
+                             f'waiting="{str(waiting).lower()}",'
+                             f'last_by="{_esc(last_by)}"}} {age:.3f}')
+                if waiting:
+                    nwait[kind] += 1
+                    waits.append(f'github_item_waiting_days{{{labels},'
+                                 f'last_by="{_esc(last_by)}"}} '
+                                 f'{max(0.0, (now - since) / 86400.0) if since else age:.3f}')
+    out += counts or ['github_items_open{kind="",repo=""} 0']
+    out += infos + waits
+    for kind in ("issue", "pr"):
+        a(f'github_items_waiting{{kind="{kind}"}} {nwait[kind]}')
+    return out
 
 
 def collect_github(now):
@@ -350,6 +449,9 @@ def collect_github(now):
               f'base="{_esc(pr.get("baseRefName",""))}",'
               f'url="{_esc(pr.get("url",""))}"'
               f'}} {_age_days(pr.get("createdAt"), now):.2f}')
+
+    # ---- issues + PRs together, with who they are waiting on ----
+    out += _gh_items(live, now)
 
     # ---- merged-PR lead time (flow) ----
     # One series set for the whole owner, not per repo: per-repo x per-day
