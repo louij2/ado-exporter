@@ -46,6 +46,10 @@ would talk someone into deleting unfinished work.
 | `github_branches_compared{outcome}` | Branches compared, and any skipped by `MAX_COMPARES` |
 | `github_branches_merged{repo}` / `github_branches_unmerged{repo}` | Split by whether the branch has already landed |
 | `github_branch_info{repo,branch,status,ahead,behind,merged,url}` | One series per non-default branch; **value is days idle** |
+| `github_items_open{kind,repo}` | Open issues (`kind="issue"`) and PRs (`kind="pr"`) per repo |
+| `github_item_info{kind,repo,number,title,author,author_kind,url,waiting,last_by}` | One series per open issue or PR; **value is its age in days**. `author_kind` is `owner`, `bot` or `external` |
+| `github_item_waiting_days{kind,repo,number,title,author,author_kind,url,last_by}` | Only items **waiting on the owner**; value is days since the last human activity |
+| `github_items_waiting{kind}` | How many are waiting on the owner |
 | `github_rate_limit_remaining` | Requests left in the current GitHub window |
 | `code_exporter_last_run_timestamp` | Liveness for the slower branch/GitHub poll |
 
@@ -80,6 +84,14 @@ makes a sortable, clickable table panel possible in Grafana, and it's safe
 at ~100 items. If your board holds thousands, drop the title label and
 join on `id` in Grafana instead.
 
+**Waiting on the owner** means the last *human* activity on an open issue or PR
+(its creation, a comment or a PR review) is by someone other than `GITHUB_OWNER`.
+Bot comments are ignored as activity, so CI noise on the owner's own PR never
+makes it "waiting"; but an item a bot *opened* stays waiting until the owner
+touches it. Bots are logins ending `[bot]` plus `GITHUB_BOTS`. Only the last 5
+comments and reviews per item, and the newest 50 open issues/PRs per repo, are
+read.
+
 Forks and archived GitHub repos are skipped by default (a fork carries its
 upstream project's whole branch list, which isn't your work and drowns out
 what is) — set `SKIP_FORKS=0` to include them.
@@ -92,6 +104,7 @@ what is) — set `SKIP_FORKS=0` to include them.
 | `ADO_PAT_FILE` | `/run/secrets/ado-pat` | File holding a PAT scoped **Work Items: Read** (add **Code: Read** too for PR/branch metrics) |
 | `GITHUB_OWNER` | *(unset)* | Optional — GitHub user/org to also watch. Leave unset to disable GitHub metrics entirely |
 | `GITHUB_TOKEN_FILE` | `/run/secrets/github-token` | Only read if `GITHUB_OWNER` is set. Fine-grained PAT scoped Contents:Read, Pull requests:Read, Metadata:Read |
+| `GITHUB_BOTS` | `dependabot,renovate,github-actions,copilot,…,unraid-bot` | Extra logins treated as bots (comma-separated, case-insensitive) |
 | `LISTEN_PORT` | `9823` | |
 | `CACHE_SECONDS` | `120` | Work-item cache |
 | `CODE_CACHE_SECONDS` | `600` | Branch/GitHub cache — that half is much more expensive to poll |

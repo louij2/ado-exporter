@@ -497,5 +497,69 @@ with mock.patch.object(exporter, "_gh_auth", lambda: "Bearer x"), \
 ok &= check("GitHub PR lead time", 'github_prs_merged_window{project="' in gm
             and 'quantile="0.5"} 1.000' in gm, [l for l in gm.splitlines() if "merge" in l])
 
+# ---- issues + PRs waiting on the owner (#1606) ----------------------------
+def it(n, author, created, comments=(), reviews=(), title="t"):
+    return {"number": n, "title": title, "createdAt": iso(created),
+            "url": f"https://github.com/louij2/r/issues/{n}",
+            "author": {"login": author} if author else None,
+            "comments": {"nodes": [{"createdAt": iso(d), "author": {"login": a}} for a, d in comments]},
+            "reviews": {"nodes": [{"submittedAt": iso(d), "author": {"login": a}} for a, d in reviews]}}
+
+
+GH_ITEMS = [dict(GH_REPOS[0], name="r",
+    issues={"totalCount": 5, "nodes": [
+        it(1, "stranger", 5 * DAY),                                   # nobody answered: waiting 5d
+        it(2, "stranger", 5 * DAY, [("louij2", 4 * DAY)]),            # owner answered: not waiting
+        it(3, "stranger", 5 * DAY, [("louij2", 4 * DAY), ("stranger", 2 * DAY)]),  # they came back: 2d
+        it(4, "louij2", 5 * DAY, [("github-actions", DAY)]),          # bot noise on own issue: not waiting
+        it(5, "dependabot[bot]", 1 * DAY, title='bump "x"'),          # bot-opened, untouched: waiting
+    ]},
+    pullRequests={"totalCount": 1, "nodes": [
+        dict(it(9, "louij2", 3 * DAY, reviews=[("stranger", DAY)]),
+             isDraft=False, mergeable="MERGEABLE", headRefName="feat/x", baseRefName="main"),
+    ]})]
+
+
+def fake_gh_items(method, url, body=None, auth=None):
+    if url.endswith("/graphql"):
+        return ({"data": {"repositoryOwner": {"repositories": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": GH_ITEMS}}}}, 4321)
+    return (GH_COMPARE[url.rsplit("...", 1)[-1]], 4321)
+
+
+with mock.patch.object(exporter, "_gh_auth", lambda: "Bearer x"), \
+     mock.patch.object(exporter, "_gh", fake_gh_items), \
+     mock.patch.object(exporter, "GITHUB_OWNER", "louij2"):
+    gi = "\n".join(exporter.collect_github(T0))
+gil = gi.splitlines()
+waits = {l.split('number="')[1].split('"')[0]: float(l.rsplit(" ", 1)[1])
+         for l in gil if l.startswith("github_item_waiting_days{")}
+ok &= check("issues counted per repo", 'github_items_open{kind="issue",repo="r"} 5' in gi)
+ok &= check("PRs counted in the same metric", 'github_items_open{kind="pr",repo="r"} 1' in gi)
+ok &= check("unanswered external issue waits since it opened", abs(waits.get("1", 0) - 5) < 0.01, waits)
+ok &= check("owner's reply clears waiting", "2" not in waits, waits)
+ok &= check("a fresh external comment restarts the wait", abs(waits.get("3", 0) - 2) < 0.01, waits)
+ok &= check("bot comments on the owner's own issue are not waiting", "4" not in waits, waits)
+ok &= check("a bot-opened item counts until the owner touches it", "5" in waits, waits)
+ok &= check("an external review on the owner's PR waits", abs(waits.get("9", 0) - 1) < 0.01, waits)
+ok &= check("author_kind distinguishes owner/bot/external",
+            'number="1",title="t",author="stranger",author_kind="external"' in gi
+            and 'author_kind="bot"' in gi and 'author_kind="owner"' in gi)
+ok &= check("waiting totals per kind", 'github_items_waiting{kind="issue"} 3' in gi
+            and 'github_items_waiting{kind="pr"} 1' in gi, [l for l in gil if "items_waiting" in l])
+ok &= check("item titles are escaped", 'title="bump \\"x\\""' in gi)
+ok &= check("every item line ends in a number",
+            not [l for l in gil if l.startswith("github_item") and
+                 not l.rsplit(" ", 1)[-1].replace(".", "").isdigit()])
+GH_ITEMS[:] = [dict(GH_ITEMS[0], issues={"totalCount": 0, "nodes": []},
+                    pullRequests={"totalCount": 0, "nodes": []})]
+with mock.patch.object(exporter, "_gh_auth", lambda: "Bearer x"), \
+     mock.patch.object(exporter, "_gh", fake_gh_items):
+    gz = "\n".join(exporter.collect_github(T0))
+ok &= check("the explicit zero appears when nothing is open",
+            'github_items_open{kind="",repo=""} 0' in gz and 'github_items_waiting{kind="issue"} 0' in gz)
+
+
 print("\nOK" if ok else "\nFAILURES")
 sys.exit(0 if ok else 1)
